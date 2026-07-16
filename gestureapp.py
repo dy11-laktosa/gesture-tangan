@@ -1,7 +1,7 @@
 """
 Hand Gesture Detection App
 Real-time hand gesture detection using OpenCV and MediaPipe.
-Supports multi-hand detection (up to 2 hands) and normal window with Close/Minimize buttons.
+Supports multi-hand detection, face detection for nose touching, and resizable window.
 """
 
 import cv2
@@ -9,6 +9,7 @@ import numpy as np
 import mediapipe as mp
 import mediapipe.python.solutions.hands as mp_hands
 import mediapipe.python.solutions.drawing_utils as mp_drawing
+import mediapipe.python.solutions.face_detection as mp_face
 import time
 import subprocess
 from enum import Enum, auto
@@ -25,6 +26,7 @@ MUSIC_PATH = "FOTO KITA BLUR - SAL PRIADI (mp3cut.net).mp3"
 MUSIC_PATH_2 = "Hidup jokowi  sound meme.mp3"
 MUSIC_PATH_TWO_FISTS = "jokowi-saya-akan-lawan.mp3"
 MUSIC_PATH_ONE_INDEX = "jokowi-dulu-saya-diam.mp3"
+MUSIC_PATH_KICAU_MANIA = "dj-kicau-mania.mp3" 
 
 BLUR_KERNEL_SIZE = 25
 EDGE_CANNY_LOW = 50
@@ -41,8 +43,9 @@ class GestureMode(Enum):
     V_SIGN = auto()
     THUMBS_UP = auto()
     FIST = auto()
-    TWO_FISTS = auto()        # Gesture baru 1
-    ONE_INDEX_FINGER = auto() # Gesture baru 2
+    TWO_FISTS = auto()        
+    ONE_INDEX_FINGER = auto() 
+    KICAU_MANIA = auto()      
 
 
 class AudioManager:
@@ -128,7 +131,6 @@ class GestureDetector:
         return thumb_above > hand_height * 0.3
 
     def _is_fist_single(self, lm, fingers_up: list[bool]) -> bool:
-        """Helper to check if a single hand is a fist."""
         if any(fingers_up):
             return False
         thumb_tip = lm[self.THUMB_TIP]
@@ -151,52 +153,56 @@ class GestureDetector:
 
         return self._stable_mode
 
-    def detect_multi(self, multi_hand_landmarks) -> GestureMode:
-        """Analyze up to 2 hands to determine the global application mode."""
+    def detect_multi(self, multi_hand_landmarks, nose_coords=None) -> GestureMode:
         if not multi_hand_landmarks:
             return self._debounce(GestureMode.NORMAL)
         
         num_hands = len(multi_hand_landmarks)
         
-        # Ekstrak status jari untuk semua tangan yang terdeteksi
-        hands_data = []
+        content_data = []
         for hand_lms in multi_hand_landmarks:
             lm = hand_lms.landmark
             fingers_up = [
                 self._finger_up(lm, tip, pip)
                 for tip, pip in zip(self.FINGER_TIPS, self.FINGER_PIPS)
             ]
-            hands_data.append((lm, fingers_up))
+            content_data.append((lm, fingers_up))
+
+        # --- GESTURE KICAU MANIA (1 TANGAN MEMEGANG HIDUNG) ---
+        if nose_coords is not None:
+            nose_x, nose_y = nose_coords
+            for lm, _ in content_data:
+                # Cek jempol (4) atau telunjuk (8) apakah dekat dengan hidung
+                for tip_idx in [self.THUMB_TIP, 8]:  
+                    tip = lm[tip_idx]
+                    distance = np.sqrt((tip.x - nose_x)**2 + (tip.y - nose_y)**2)
+                    if distance < 0.06:
+                        return self._debounce(GestureMode.KICAU_MANIA)
 
         # --- GESTURE 2 TANGAN ---
         if num_hands == 2:
-            fist_hand1 = self._is_fist_single(hands_data[0][0], hands_data[0][1])
-            fist_hand2 = self._is_fist_single(hands_data[1][0], hands_data[1][1])
+            fist_hand1 = self._is_fist_single(content_data[0][0], content_data[0][1])
+            fist_hand2 = self._is_fist_single(content_data[1][0], content_data[1][1])
             if fist_hand1 and fist_hand2:
                 return self._debounce(GestureMode.TWO_FISTS)
 
-        # --- GESTURE 1 TANGAN (JIKA 2 TANGAN TERDETEKSI, AMBIL TANGAN PERTAMA) ---
-        lm, fingers_up = hands_data[0]
+        # --- GESTURE 1 TANGAN ---
+        lm, fingers_up = content_data[0]
         index_up, middle_up, ring_up, pinky_up = fingers_up
 
-        # Satu jari telunjuk teracung (Telunjuk UP, sisanya DOWN)
         if index_up and not middle_up and not ring_up and not pinky_up:
             return self._debounce(GestureMode.ONE_INDEX_FINGER)
 
-        # V Sign (Telunjuk dan Tengah UP)
         if index_up and middle_up and not ring_up and not pinky_up:
             return self._debounce(GestureMode.V_SIGN)
 
-        # Thumbs Up
         if self._is_thumbs_up(lm, fingers_up):
             return self._debounce(GestureMode.THUMBS_UP)
 
-        # Single Fist
         if self._is_fist_single(lm, fingers_up):
             return self._debounce(GestureMode.FIST)
 
         return self._debounce(GestureMode.NORMAL)
-
 
 class EffectRenderer:
     """Applies visual effects and text overlays to camera frames."""
@@ -210,6 +216,7 @@ class EffectRenderer:
         self._fist_anim_start = 0.0
         self._two_fists_anim_start = 0.0
         self._one_index_anim_start = 0.0
+        self._kicau_anim_start = 0.0
         self._vsign_start_time = 0.0
 
     def reset_vsign_anim(self):
@@ -328,7 +335,6 @@ class EffectRenderer:
         return output
 
     def apply_two_fists(self, frame: np.ndarray, first_frame: bool) -> np.ndarray:
-        """Visual effect for 2 fists: Flashy Dark-Red overlay + text."""
         if first_frame:
             self._two_fists_anim_start = time.time()
 
@@ -344,7 +350,6 @@ class EffectRenderer:
         return output
 
     def apply_one_index(self, frame: np.ndarray, first_frame: bool) -> np.ndarray:
-        """Visual effect for 1 index finger: Dramatic invert/gray blend + text."""
         if first_frame:
             self._one_index_anim_start = time.time()
 
@@ -359,6 +364,21 @@ class EffectRenderer:
         )
         return output
 
+    def apply_kicau_mania(self, frame: np.ndarray, first_frame: bool) -> np.ndarray:
+        if first_frame:
+            self._kicau_anim_start = time.time()
+
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (frame.shape[1], frame.shape[0]), (0, 255, 255), -1)
+        output = cv2.addWeighted(frame, 0.7, overlay, 0.3, 0)
+
+        self._put_text_centered(
+            output, "KICAU MANIA BOS!!", font_scale=FONT_SCALE_MAIN,
+            color=(0, 255, 0), thickness=4,
+            outline_color=(0, 0, 0), outline_thickness=8
+        )
+        return output
+
     def draw_status(self, frame: np.ndarray, mode: GestureMode):
         status_map = {
             GestureMode.NORMAL:           ("NORMAL MODE",       (180, 180, 180)),
@@ -367,6 +387,7 @@ class EffectRenderer:
             GestureMode.FIST:             ("FIST DETECTED",     (0, 0, 255)),
             GestureMode.TWO_FISTS:        ("2 FISTS DETECTED",  (0, 64, 255)),
             GestureMode.ONE_INDEX_FINGER: ("INDEX DETECTED",    (255, 255, 255)),
+            GestureMode.KICAU_MANIA:      ("KICAU MANIA MODE",  (0, 255, 255)),
         }
         label, color = status_map[mode]
 
@@ -386,7 +407,7 @@ class EffectRenderer:
 
 
 class HandGestureApp:
-    """Main application: orchestrates webcam, MediaPipe detection, state management, and effects."""
+    """Main application: orchestrates webcam, MediaPipe, state management, and effects."""
 
     SKIP_CAMERAS = ["droidcam"]
 
@@ -394,7 +415,6 @@ class HandGestureApp:
         self.mp_hands = mp_hands
         self.mp_draw = mp_drawing
         
-        # Inisialisasi MediaPipe untuk mendeteksi maksimal 2 tangan
         self.hands = self.mp_hands.Hands(
             static_image_mode=False,
             max_num_hands=2,
@@ -402,27 +422,32 @@ class HandGestureApp:
             min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
         )
 
+        self.face_detection = mp_face.FaceDetection(
+            min_detection_confidence=0.6,
+            model_selection=0 
+        )
+
         self.gesture_detector = GestureDetector()
         self.renderer = EffectRenderer()
         self.audio = AudioManager()
         
-        # Registrasi Audio Track
         self.audio.load("vsign", MUSIC_PATH)
         self.audio.load("fist", MUSIC_PATH_2)
         self.audio.load("two_fists", MUSIC_PATH_TWO_FISTS)
         self.audio.load("one_index", MUSIC_PATH_ONE_INDEX)
+        self.audio.load("kicau_mania", MUSIC_PATH_KICAU_MANIA)
 
         self.current_mode: GestureMode = GestureMode.NORMAL
         self._thumbs_first_frame = False
         self._fist_first_frame = False
         self._two_fists_first_frame = False
         self._one_index_first_frame = False
+        self._kicau_first_frame = False
 
     def _handle_mode_transition(self, new_mode: GestureMode):
         if new_mode == self.current_mode:
             return
 
-        # Hentikan audio dari mode sebelumnya
         leaving = self.current_mode
         if leaving == GestureMode.V_SIGN:
             self.audio.stop("vsign")
@@ -432,8 +457,9 @@ class HandGestureApp:
             self.audio.stop("two_fists")
         elif leaving == GestureMode.ONE_INDEX_FINGER:
             self.audio.stop("one_index")
+        elif leaving == GestureMode.KICAU_MANIA:
+            self.audio.stop("kicau_mania")
 
-        # Masuk ke mode baru
         entering = new_mode
         if entering == GestureMode.V_SIGN:
             self.audio.play("vsign")
@@ -449,6 +475,9 @@ class HandGestureApp:
         elif entering == GestureMode.ONE_INDEX_FINGER:
             self.audio.play("one_index", loop=True)
             self._one_index_first_frame = True
+        elif entering == GestureMode.KICAU_MANIA:
+            self.audio.play("kicau_mania", loop=True)
+            self._kicau_first_frame = True
 
         self.current_mode = entering
 
@@ -485,19 +514,15 @@ class HandGestureApp:
             print("[ERROR] Cannot open webcam. Ensure camera is not in use by another app.")
             return
 
-        # Pengaturan awal resolusi kamera internal
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
-        # Mengubah jendela agar memiliki dekorasi Windows (Minimize & Close X)
         window_name = "Hand Gesture Detection"
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        cv2.setWindowProperty(window_name, cv2.WND_PROP_AUTOSIZE, cv2.WINDOW_AUTOSIZE)
 
-        print("[INFO] App running. Klik tombol X di jendela atau tekan Q/ESC untuk keluar.")
+        print("[INFO] App running. Anda bisa menggeser dan mengubah ukuran jendela kamera.")
 
         while True:
-            # Pengecekan aktif apakah tombol 'X' di pojok kanan atas diklik
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
                 print("[INFO] Tombol X diklik. Menutup aplikasi...")
                 break
@@ -507,18 +532,23 @@ class HandGestureApp:
                 print("[ERROR] Failed to read frame from webcam.")
                 break
 
-            # Mirroring frame agar lebih natural (cermin)
             frame = cv2.flip(frame, 1)
-
-            # Pemrosesan deteksi tangan melalui MediaPipe
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.hands.process(rgb_frame)
+            
+            nose_coords = None
+            face_results = self.face_detection.process(rgb_frame)
+            if face_results.detections:
+                detection = face_results.detections[0]
+                
+                if detection.location_data and detection.location_data.relative_keypoints:
+                    nose_kp = detection.location_data.relative_keypoints[2]
+                    nose_coords = (nose_kp.x, nose_kp.y)
 
-            # Deteksi kombinasi gesture multi-tangan
-            raw_mode = self.gesture_detector.detect_multi(results.multi_hand_landmarks)
+            hands_results = self.hands.process(rgb_frame)
+
+            raw_mode = self.gesture_detector.detect_multi(hands_results.multi_hand_landmarks, nose_coords)
             self._handle_mode_transition(raw_mode)
 
-            # Logika Rendering Efek Visual berdasarkan mode aktif
             if self.current_mode == GestureMode.V_SIGN:
                 frame = self.renderer.apply_v_sign(frame)
             elif self.current_mode == GestureMode.THUMBS_UP:
@@ -533,35 +563,33 @@ class HandGestureApp:
             elif self.current_mode == GestureMode.ONE_INDEX_FINGER:
                 frame = self.renderer.apply_one_index(frame, self._one_index_first_frame)
                 self._one_index_first_frame = False
+            elif self.current_mode == GestureMode.KICAU_MANIA:
+                frame = self.renderer.apply_kicau_mania(frame, self._kicau_first_frame)
+                self._kicau_first_frame = False
 
-            # Menggambar kerangka titik/tulang tangan
-            if results.multi_hand_landmarks:
-                for hand_landmarks in results.multi_hand_landmarks:
+            if hands_results.multi_hand_landmarks:
+                for hand_landmarks in hands_results.multi_hand_landmarks:
                     self.mp_draw.draw_landmarks(
                         frame, hand_landmarks, self.mp_hands.HAND_CONNECTIONS
                     )
 
-            # Cetak HUD Status dan Hint di layar kamera
             self.renderer.draw_status(frame, self.current_mode)
             self.renderer.draw_hint(frame)
 
-            # Tampilkan ke layar
             cv2.imshow(window_name, frame)
 
-            # Pengecekan Input Keyboard alternatif
             key = cv2.waitKey(1) & 0xFF
             if key in (ord('q'), ord('Q'), 27):
                 break
 
-        # Proses pembersihan memori dan penutupan kamera
         self.audio.stop_all()
         cap.release()
         cv2.destroyAllWindows()
         self.hands.close()
+        self.face_detection.close()
         print("[INFO] App closed.")
 
 
-# Entry point untuk menjalankan aplikasi secara langsung
 if __name__ == "__main__":
     app = HandGestureApp()
     app.run()
